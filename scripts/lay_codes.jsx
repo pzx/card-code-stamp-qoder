@@ -50,6 +50,8 @@
         doc.artboards[i].artboardRect = [cx - NEW_W / 2, cy + NEW_H / 2, cx + NEW_W / 2, cy - NEW_H / 2];
     }
 
+    var barRef = {};
+    var SEAM = 0.02 * 72 / 25.4;          // 相邻黑条搭接量，消除导出取整造成的白缝
     for (var i = 0; i < n; i++) {
         var code = codes[i];
         var r = doc.artboards[i].artboardRect;
@@ -63,9 +65,28 @@
             c.cyan = 0; c.magenta = 0; c.yellow = 0; c.black = bit ? 100 : 0;
             rect.fillColor = c;
             try { rect.overprint = false; } catch (eOv) {}  // 挖空覆盖，禁叠印（否则与背景混色扫码失效）
+            barRef[i + "_" + p] = rect;
         }
     }
+
+    // 相邻两条都是黑条时让左边那条向右搭接一点（同色重叠不可见），避免 AI 放大看到白缝
+    var seams = 0;
+    for (var i = 0; i < n; i++) {
+        for (var s = 0; s < nBars - 1; s++) {
+            if (!((codes[i] >> bitOf[s]) & 1) || !((codes[i] >> bitOf[s + 1]) & 1)) continue;
+            var a = barRef[i + "_" + s], b2 = barRef[i + "_" + (s + 1)];
+            if (!a || !b2) continue;
+            try {
+                var ab = a.geometricBounds;
+                a.width = (b2.geometricBounds[0] - ab[0]) + SEAM;
+                a.position = [ab[0], ab[1]];
+                seams++;
+            } catch (eSeam) {}
+        }
+    }
+
     report.push("artboards=" + n);
+    report.push("seamsClosed=" + seams);
     report.push("codes=" + codes.join(","));
     return report.join(";");
 })();

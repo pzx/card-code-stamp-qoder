@@ -11,6 +11,7 @@ PDF 输入 -> 输出 PDF；AI 输入 -> 输出 .ai（可编辑）+ 转曲 PDF。
 规格见 references/models.md；Illustrator 约束见 references/illustrator-automation.md。
 """
 import argparse
+import copy
 import csv
 import io
 import os
@@ -132,6 +133,71 @@ def geometry(catalog, meta, target):
         "TOP_OFF": (tpl["bar_h"] + off) * MM, "BAR_H": (tpl["bar_h"] + off) * MM,
         "NBARS": len(tpl["slots"]), "size": page, "max_code": meta["max_code"],
     }
+
+
+def measure_band(src, bar_h_mm, nbars, tol=0.3):
+    """量源文件首页底部码带几何 -> (lefts_mm, widths_mm)；没有完整码带返回 None。
+
+    只认"条高≈模版条高且贴页面底边"的填充对象，按 x 分组后必须正好 nbars 组，
+    源文件里同一槽位叠了多条（重复对象）时组数仍为 nbars，但会被后续码条数门槛抓到。
+    """
+    import pymupdf
+    d = pymupdf.open(src)
+    try:
+        page = d[0]
+        R = page.rect
+        got = []
+        for dr in page.get_drawings():
+            if dr["type"] not in ("f", "fs"):
+                continue
+            r = dr["rect"]
+            if abs(r.height / MM - bar_h_mm) > tol or abs((R.y1 - r.y1) / MM) > tol:
+                continue
+            got.append(((r.x0 - R.x0) / MM, r.width / MM))
+    finally:
+        d.close()
+    got.sort()
+    groups = []
+    for x, w in got:
+        if groups and abs(x - groups[-1][-1][0]) <= 0.05:
+            groups[-1].append((x, w))
+        else:
+            groups.append([(x, w)])
+    if len(groups) != nbars:
+        return None
+    return [g[-1][0] for g in groups], [g[-1][1] for g in groups]
+
+
+def band_inventory(pdf, bar_h_mm, trim, limit=0, tol=0.3):
+    """按页统计 (码带内填充对象数, 整页/整版尺寸矩形数, 图像数)。
+
+    码带内只数填充对象，且排除整页/裁切尺寸的矩形（背景页、裁切框），
+    这样"是否新增了对象"可以稳定比较，不受 AI 往返时拆合路径的影响。
+    """
+    import pymupdf
+    tw, th = trim
+    d = pymupdf.open(pdf)
+    band = big = imgs = 0
+    try:
+        for i, page in enumerate(d):
+            if limit and i >= limit:
+                break
+            R = page.rect
+            pw, ph = R.width / MM, R.height / MM
+            for dr in page.get_drawings():
+                r = dr["rect"]
+                w, h = r.width / MM, r.height / MM
+                near = ((abs(w - pw) < 1.6 and abs(h - ph) < 1.6)
+                        or (abs(w - tw) < 1.6 and abs(h - th) < 1.6))
+                if near:
+                    big += 1
+                elif (dr["type"] in ("f", "fs")
+                      and r.y1 > R.y1 - (bar_h_mm + tol) * MM and r.y0 < R.y1 - tol * MM):
+                    band += 1
+            imgs += len(page.get_images(full=False))
+    finally:
+        d.close()
+    return band, big, imgs
 
 
 # ---------------------------------------------------------------- JSX / COM
@@ -293,6 +359,11 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--codes-csv", default=None)
+    ap.add_argument("--mode", default="auto", choices=["auto", "recolor", "draw"],
+                    help="auto：源文件已带完整码带就只改色(recolor)，否则新画(draw)")
+    ap.add_argument("--recolor", action="store_true", help="等价于 --mode recolor")
+    ap.add_argument("--band-source", action="store_true",
+                    help="码带几何以源文件实测为准（源已带完整码带且与模版几何不一致时用）")
     ap.add_argument("--no-audit", action="store_true")
     ap.add_argument("--catalog", default=DEFAULT_CATALOG)
     ap.add_argument("--dlg-range", default="130,283")
@@ -340,10 +411,43 @@ def main():
     frames = count_frames(src, meta["trim"], n)
     expect_deleted = 2 * n + frames
 
+    band = measure_band(src, g["BAR_H"] / MM, g["NBARS"])
+    mode_sel = "recolor" if a.recolor else a.mode
+    if mode_sel == "auto":
+        mode_sel = "recolor" if band else "draw"
+        print("模式: auto -> %s（源文件%s完整码带）"
+              % (mode_sel, "已有" if band else "没有"))
+    if mode_sel == "recolor":
+        if not band:
+            raise SystemExit("源文件首页没有完整码带（模版需要 %d 条），不能走 recolor；"
+                             "请用 --mode draw 新画" % g["NBARS"])
+        dev = max([abs(band[0][i] - g["LEFTS"][i] / MM) for i in range(g["NBARS"])]
+                  + [abs(band[1][i] - g["WIDTHS"][i] / MM) for i in range(g["NBARS"])])
+        if dev > 0.05:
+            if not a.band_source:
+                raise SystemExit(
+                    "源文件码带几何与模版 %s 不一致（最大偏差 %.3fmm）：实测 lefts=%s widths=%s\n"
+                    "确认源文件的码带才是正确几何请加 --band-source；否则先修正 catalog 或换型号"
+                    % (meta["template"], dev,
+                       ",".join("%.3f" % v for v in band[0]),
+                       ",".join("%.3f" % v for v in band[1])))
+            tpl = catalog["templates"][meta["template"]]
+            g["LEFTS"] = [v * MM for v in band[0]]
+            g["WIDTHS"] = [v * MM for v in band[1]]
+            bits_x = [s["bit"] for s in sorted(tpl["slots"], key=lambda s: s["x"])]
+            g["BITOF"] = bits_x
+            shift = 3.0 if target == "bleed" else 0.0
+            catalog = copy.deepcopy(catalog)
+            catalog["templates"][meta["template"]]["slots"] = [
+                {"x": band[0][i] - shift, "w": band[1][i], "bit": bits_x[i]}
+                for i in range(g["NBARS"])]
+            print("  码带几何改用源文件实测（与模版最大偏差 %.3fmm）" % dev)
+    recolor = mode_sel == "recolor"
+
     def fmt(lst):
         return ",".join("%.4f" % v for v in lst)
 
-    lay = build_jsx("lay_codes.jsx",
+    lay = build_jsx("recolor_codes.jsx" if recolor else "lay_codes.jsx",
                     NEW_W="%.4f" % g["NEW_W"], NEW_H="%.4f" % g["NEW_H"],
                     TRIM_W="%.4f" % g["TRIM_W"], TRIM_H="%.4f" % g["TRIM_H"],
                     LEFTS=fmt(g["LEFTS"]), WIDTHS=fmt(g["WIDTHS"]),
@@ -381,6 +485,15 @@ def main():
         print("  [warn] deletedMarks=%s 预期=%s（以结构审计残留检查为准）"
               % (parts["deletedMarks"], expect_deleted))
     print("gate: codes ok, marks=%s (2*%d+%d frames)" % (parts["deletedMarks"], n, frames))
+    if recolor:
+        drawn = int(parts.get("drawn", 0))
+        recolored = int(parts.get("recolored", 0))
+        print("recolor: 改色 %d 条, 补画 %d 条%s"
+              % (recolored, drawn, ("（缺失槽位 %s）" % parts.get("missing", "")) if drawn else ""))
+        if drawn or recolored < n * g["NBARS"]:
+            doc.Close(2)
+            raise SystemExit("GATE FAILED: recolor 未覆盖全部码条（改色 %d / 需要 %d，补画 %d）"
+                             % (recolored, n * g["NBARS"], drawn))
 
     base = a.name or (os.path.splitext(os.path.basename(src))[0] + "_铺码")
     base = state_suffix(base, target)
@@ -436,14 +549,23 @@ def main():
         import verify as verify_mod
         import audit as audit_mod
         print()
+        s_band, s_big, s_img = band_inventory(src, g["BAR_H"] / MM, meta["trim"], limit=n)
         ok = True
         for dp in final_pdfs:
             good, msg = verify_mod.self_check(dp, key, a.rule, a.start, catalog, expect=target)
             print("自检:", os.path.basename(dp), msg, "OK" if good else "FAIL")
             ok &= good
+            o_band, o_big, o_img = band_inventory(dp, g["BAR_H"] / MM, meta["trim"])
+            want = s_band if recolor else s_band + n * g["NBARS"]
+            print("对象对比: 码带内填充对象 源=%d 出=%d（期望 %d） 整页/裁切矩形 源=%d 出=%d 图像 源=%d 出=%d"
+                  % (s_band, o_band, want, s_big, o_big, s_img, o_img))
+            if o_band != want or o_big > s_big or o_img > s_img:
+                ok = False
+                print("  GATE FAILED: 除码条外不得新增对象（码带内对象数必须%s，整页/裁切矩形与图像不得多于源文件）"
+                      % ("与源文件相同" if recolor else "只多出 %d 条码条" % (n * g["NBARS"])))
             audit_mod.audit(dp, key, a.rule, catalog, start=a.start)  # 结构层参考诊断
         if not ok:
-            raise SystemExit("像素硬门槛未通过，不得交付（见上方自检）")
+            raise SystemExit("硬门槛未通过，不得交付（见上方自检/对象对比）")
     print("done", mode)
 
 

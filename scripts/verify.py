@@ -7,6 +7,8 @@
   * 150dpi 逐页逐槽像素反解码 mismatch=0
   * 黑条无色偏（R/G/B 三通道差 ≤24，防四色黑/灰）
   * 残留裁切框/页边框/标记 = 0
+  * 每页码条数 == 模版槽数（重复对象/漏画都会被这条抓到）
+  * 相邻两条黑条之间无白缝（AI 放大可见的细线）
 
 参考诊断（audit.py，结构层）：纯 CMYK/叠印/几何/字体/内容流反解码。
   注意：设计稿若在码区自带叠印色块（如 V3 rich-black 底图），内容流启发式会把
@@ -95,10 +97,57 @@ def decode(pdf, model, catalog, dpi=150, expect="auto"):
     return out, (pw, ph), casts, state, meta, odd
 
 
+def _is_black(fill):
+    if not fill:
+        return False
+    if len(fill) == 4:          # CMYK
+        return fill[3] > 0.5 and sum(fill[:3]) < 0.5
+    if len(fill) == 3:          # RGB
+        return sum(fill) < 1.5
+    return fill[0] < 0.5        # 灰度
+
+
+def band_check(pdf, model, catalog, expect="auto", tol=0.3, gap_tol=0.0005):
+    """矢量层码带硬门槛：每页码条数 == 模版槽数；相邻两条黑条之间不留缝。
+
+    返回 (条数坏页[(页, 实测条数)], 缝数, 最大缝宽mm, 槽数)。
+    """
+    doc = pymupdf.open(pdf)
+    try:
+        p0 = doc[0]
+        bars, bar_h, _state, _meta = geometry(catalog, model,
+                                              p0.rect.width / MM, p0.rect.height / MM, expect)
+        bad_count, gaps, worst = [], 0, 0.0
+        for i, page in enumerate(doc):
+            R = page.rect
+            found = []
+            for dr in page.get_drawings():
+                if dr["type"] not in ("f", "fs"):
+                    continue
+                r = dr["rect"]
+                if abs(r.height / MM - bar_h) > tol or abs((R.y1 - r.y1) / MM) > tol:
+                    continue
+                found.append((r.x0, r.x1, _is_black(dr.get("fill"))))
+            if len(found) != len(bars):
+                bad_count.append((i + 1, len(found)))
+                continue
+            found.sort()
+            for k in range(len(found) - 1):
+                if found[k][2] and found[k + 1][2]:
+                    gap = (found[k + 1][0] - found[k][1]) / MM
+                    if gap > gap_tol:
+                        gaps += 1
+                        worst = max(worst, gap)
+        return bad_count, gaps, worst, len(bars)
+    finally:
+        doc.close()
+
+
 def self_check(pdf, model, rule, start, catalog, expect="auto"):
     """硬门槛自检，返回 (ok, 摘要)。stamp.py 保存后调用。"""
     try:
         vals, size, casts, state, meta, odd = decode(pdf, model, catalog, expect=expect)
+        bad_count, gaps, worst, nbars = band_check(pdf, model, catalog, expect=expect)
     except ValueError as e:
         return False, str(e)
     try:
@@ -107,11 +156,18 @@ def self_check(pdf, model, rule, start, catalog, expect="auto"):
         return False, "规则: %s" % e
     bad = [(i + 1, v, exp[i]) for i, v in enumerate(vals) if v != exp[i]]
     residue = count_residue(pdf, meta, size[0], size[1])
-    ok = not bad and casts == 0 and residue == 0 and not odd
-    msg = ("pages=%d %s版 %.0fx%.0fmm mismatch=%d 色偏=%d 残留=%d 异尺寸页=%d"
-           % (len(vals), state_label(state), size[0], size[1], len(bad), casts, residue, len(odd)))
+    ok = (not bad and casts == 0 and residue == 0 and not odd
+          and not bad_count and gaps == 0)
+    msg = ("pages=%d %s版 %.0fx%.0fmm mismatch=%d 色偏=%d 残留=%d 异尺寸页=%d "
+           "码条坏页=%d/%d 黑条缝=%d"
+           % (len(vals), state_label(state), size[0], size[1], len(bad), casts, residue,
+              len(odd), len(bad_count), nbars, gaps))
     if bad:
         msg += " 坏页%s" % bad[:8]
+    if bad_count:
+        msg += " 条数%s" % bad_count[:8]
+    if gaps:
+        msg += " 最大缝%.4fmm" % worst
     return ok, msg
 
 
