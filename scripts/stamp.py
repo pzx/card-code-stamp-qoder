@@ -284,7 +284,7 @@ def start_dialog_watcher(pages, range_xy, ok_xy, save_paths=None):
         title = win32gui.GetWindowText(h)
         if win32gui.GetClassName(h) != "#32770":
             return
-        time.sleep(0.5)
+        time.sleep(1.0)
         # 1) PDF 导入对话框：填范围 + 点确定（DroverLord 代理控件需坐标点击）
         if "PDF" in title:
             es = edits(h)
@@ -292,11 +292,13 @@ def start_dialog_watcher(pages, range_xy, ok_xy, save_paths=None):
                 es.sort(key=lambda c: win32gui.GetWindowRect(c)[1])
                 rng = es[-1]
                 click_rel(h, *range_xy)
-                time.sleep(0.3)
+                time.sleep(0.6)
                 win32gui.SendMessage(rng, 0x00B1, 0, -1)
+                time.sleep(0.2)
                 for ch in "1-%d" % pages:
                     win32gui.SendMessage(rng, win32con.WM_CHAR, ord(ch), 0)
-                time.sleep(0.3)
+                    time.sleep(0.05)
+                time.sleep(0.6)
             click_rel(h, *ok_xy)
             print("watcher: PDF 导入范围 1-%d 已确认" % pages)
             return
@@ -469,9 +471,23 @@ def main():
                       os.path.join(outdir, "_tmp_outlined.pdf")]
     else:
         save_paths = [os.path.join(outdir, "_tmp_coded.pdf")]
-    watcher = start_dialog_watcher(n, (rx, ry), (ox, oy), save_paths)
-    doc = app.Open(src)
-    print("opened", doc.Name, "artboards:", doc.Artboards.Count, "%.1fs" % (time.time() - t))
+    watcher = None
+    doc = None
+    for attempt in range(3):
+        watcher = start_dialog_watcher(n, (rx, ry), (ox, oy), save_paths)
+        doc = app.Open(src)
+        ab = doc.Artboards.Count
+        print("opened", doc.Name, "artboards:", ab, "%.1fs" % (time.time() - t))
+        if mode != "pdf" or ab == n:
+            break
+        print("  [warn] 画板数 %d != 期望 %d：PDF 导入范围没生效，关闭重试 (%d/3)" % (ab, n, attempt + 1))
+        doc.Close(2)
+        watcher.set()
+        doc = None
+        time.sleep(2)
+    if doc is None:
+        raise SystemExit("PDF 导入失败：画板数始终不等于页数 %d（导入对话框「范围」未生效，"
+                         "请检查 --dlg-range/--dlg-ok 坐标）" % n)
 
     t = time.time()
     report = app.DoJavaScript(lay)
